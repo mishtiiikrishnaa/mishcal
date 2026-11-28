@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Fetch timetable using normal browser login or existing session secrets."""
+"""Fetch the timetable using an existing, authorised portal session.
+No browser automation or password storage. The last good ICS survives failed syncs.
+Optional DIGIICAMPUS_SESSION secret: token on line 1, cookie on line 2.
+The original two secrets remain supported if the combined secret is absent.
+"""
 import json
 import os
-import sys
+import tempfile
+import urllib.error
+from pathlib import Path
+from zoneinfo import ZoneInfo
 import urllib.request
 import urllib.parse
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
 
 CLASS_IDS = [2467, 2484, 2495, 2508, 2519, 2530, 3597, 3979]
 BASE_URL = "https://skcet.digiicampus.com/rest/classes/v2/lessons"
@@ -24,47 +30,79 @@ def build_request_url():
     return f"{BASE_URL}?{urllib.parse.urlencode(params)}"
 
 
+class SyncError(Exception):
+    def __init__(self, category, message):
+        super().__init__(message)
+        self.category = category
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # never forward session credentials to another location
+
+
+def get_credentials():
+    combined = os.environ.get("DIGIICAMPUS_SESSION", "").strip()
+    if combined:
+        parts = combined.splitlines()
+        if len(parts) != 2 or not all(part.strip() for part in parts):
+            raise SyncError("Configuration", "DIGIICAMPUS_SESSION must contain exactly two nonempty lines: token, then cookie.")
+        token, cookie = (part.strip() for part in parts)
+    else:
+        token = os.environ.get("DIGIICAMPUS_AUTH_TOKEN", "").strip()
+        cookie = os.environ.get("DIGIICAMPUS_COOKIE", "").strip()
+    if not token or not cookie:
+        raise SyncError("Configuration", "Missing session credentials. Set the combined secret or both original secrets.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in token + cookie):
+        raise SyncError("Configuration", "Session credentials contain invalid control characters.")
+    try:
+        (token + cookie).encode("latin-1")
+    except UnicodeEncodeError:
+        raise SyncError("Configuration", "Session credentials contain invalid header characters.") from None
+    return token, cookie
+
+
 def fetch_lessons(auth_token, cookie):
-    url = build_request_url()
-    req = urllib.request.Request(url)
+    req = urllib.request.Request(build_request_url())
     req.add_header("Accept", "application/json, text/plain, */*")
     req.add_header("Auth-Token", auth_token)
     req.add_header("Cookie", cookie)
-    req.add_header(
-        "User-Agent",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
-        "(KHTML, like Gecko) Version/26.5 Safari/605.1.15",
-    )
+    req.add_header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.5 Safari/605.1.15")
     req.add_header("Referer", "https://skcet.digiicampus.com/calendar")
-
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as resp:
             status = resp.status
-            body = resp.read().decode("utf-8")
+            body = resp.read()
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        raise SystemExit(
-            f"api call failed with HTTP {e.code}. "
-            f"most likely cause: your Auth-Token/Cookie secrets are stale or wrong. "
-            "go refresh them."
-        )
-    except Exception as e:
-        raise SystemExit(f"api call failed outright: {e}")
-
+        code = e.code
+        e.close()
+        if code == 401:
+            raise SyncError("Session rejected", "HTTP 401: log in normally and refresh the session secret.") from None
+        if code == 403:
+            raise SyncError("Access denied", "HTTP 403: session may be expired or access may be blocked. Check normal portal access before refreshing credentials.") from None
+        if 300 <= code < 400:
+            raise SyncError("Unexpected redirect", "Portal redirected the API request. Session may have expired; check normal portal access.") from None
+        raise SyncError("Portal error", f"HTTP {code}: retry later or check portal status.") from None
+    except (OSError, ValueError):
+        raise SyncError("Connection error", "Could not complete the API request. Check portal availability and retry.") from None
     if status != 200:
-        raise SystemExit(f"unexpected status {status}, aborting rather than writing garbage")
-
+        raise SyncError("Portal error", f"Unexpected HTTP {status}.")
     try:
         data = json.loads(body)
-    except json.JSONDecodeError:
-        raise SystemExit(
-            "response wasn't valid json — this usually means the token expired "
-            "and digicampus handed back a login page instead of data. refresh the token."
-        )
-
+    except (ValueError, UnicodeError):
+        raise SyncError("Unexpected response", "API did not return JSON. Session may be expired or the portal may be unavailable.") from None
     if not isinstance(data, list):
-        raise SystemExit(f"expected a json array of lessons, got: {type(data)}")
-
+        raise SyncError("Unexpected response", "API did not return a list of lessons. Check portal access and session validity.")
+    if not data:
+        raise SyncError("Empty timetable", "API returned zero lessons. Refusing to erase the existing calendar; check the portal or class IDs.")
+    ids = set()
+    for lesson in data:
+        if not isinstance(lesson, dict) or lesson.get("id") is None or not lesson.get("start") or not lesson.get("end"):
+            raise SyncError("Invalid timetable", "A lesson is missing its identifier or dates. Existing calendar retained.")
+        uid = str(lesson["id"])
+        if uid in ids:
+            raise SyncError("Invalid timetable", "Duplicate lesson identifiers returned. Existing calendar retained.")
+        ids.add(uid)
     return data
 
 
@@ -167,85 +205,43 @@ def build_ics(lessons, calendar_name="SKCET Timetable"):
     return "\r\n".join(lines) + "\r\n", skipped
 
 
-def browser_lessons(email, password):
-    from playwright.sync_api import sync_playwright, Error, TimeoutError
-    stage = "launch browser"
-    origin = "https://skcet.digiicampus.com"
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch()
-            context = browser.new_context()
-            page = context.new_page()
-            stage = 'open login page'
-            print(f"browser: {stage}", flush=True)
-            page.goto(origin + "/V2/", wait_until="domcontentloaded", timeout=60000)
-            stage = 'locate and fill email field'
-            print(f"browser: {stage}", flush=True)
-            page.get_by_placeholder("Registration id/email/phone no.").fill(email)
-            stage = 'locate and fill password field'
-            print(f"browser: {stage}", flush=True)
-            page.get_by_placeholder("Password", exact=True).fill(password)
-            # Use the ordinary login UI. Never solve or bypass a challenge.
-            # Wait for the site's normal Turnstile success signal.
-            stage = 'locate verification response field'
-            print(f"browser: {stage}", flush=True)
-            page.locator('input[name="cf-turnstile-response"]').wait_for(state="attached", timeout=30000)
-            stage = 'wait for normal verification'
-            print(f"browser: {stage}", flush=True)
-            page.wait_for_function("""() => !!document.querySelector('input[name=cf-turnstile-response]')?.value""", timeout=30000)
-            stage = 'submit login and await response'
-            print(f"browser: {stage}", flush=True)
-            with page.expect_response(lambda r: r.url == origin + "/rest/service/authenticate" and r.request.method == "POST", timeout=30000) as pending:
-                page.get_by_role("button", name="Sign in", exact=True).click()
-            response = pending.value
-            if not response.ok:
-                raise SystemExit("browser login rejected; use manual session mode")
-            stage = 'parse authentication response'
-            print(f"browser: {stage}", flush=True)
-            token = response.json().get("res", {}).get("token")
-            if not isinstance(token, str) or not token:
-                raise SystemExit("login did not return expected token")
-            stage = 'fetch calendar API'
-            print(f"browser: {stage}", flush=True)
-            result = context.request.get(build_request_url(), headers={"Auth-Token": token, "Accept": "application/json", "Referer": origin + "/calendar"}, timeout=30000)
-            if not result.ok:
-                raise SystemExit(f"calendar API returned HTTP {result.status}")
-            stage = 'parse calendar response'
-            print(f"browser: {stage}", flush=True)
-            lessons = result.json()
-            if not isinstance(lessons, list):
-                raise SystemExit("calendar response was not a list")
-            return lessons
-    except TimeoutError:
-        raise SystemExit(f"browser timeout at stage: {stage}; use manual mode if verification requires interaction") from None
-    except (Error, ValueError, TypeError, AttributeError) as exc:
-        raise SystemExit(f"browser failure at stage: {stage} ({type(exc).__name__})") from None
+def report(category, message, failed=False):
+    print(f"{category}: {message}", flush=True)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write(f"## Timetable sync: {category}\n\n{message}\n\n")
+    if failed and os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::error title=Timetable sync - {category}::{message}")
 
 
 def main():
-    mode = os.environ.get("DIGIICAMPUS_MODE", "manual")
-    if mode == "browser":
-        email = os.environ.get("DIGIICAMPUS_EMAIL")
-        password = os.environ.get("DIGIICAMPUS_PASSWORD")
-        if not email or not password:
-            raise SystemExit("missing browser login secrets")
-        lessons = browser_lessons(email, password)
-    elif mode == "manual":
-        auth_token = os.environ.get("DIGIICAMPUS_AUTH_TOKEN")
-        cookie = os.environ.get("DIGIICAMPUS_COOKIE")
-        if not auth_token or not cookie:
-            raise SystemExit("missing manual session secrets")
-        lessons = fetch_lessons(auth_token, cookie)
-    else:
-        raise SystemExit("unknown authentication mode")
-    ics_content, skipped = build_ics(lessons)
-
-    output_path = "docs/timetable.ics"
-    os.makedirs("docs", exist_ok=True)
-    with open(output_path, "w", newline="") as f:
-        f.write(ics_content)
-
-    print(f"fetched {len(lessons)} lessons, wrote {len(lessons) - skipped} events, {skipped} skipped")
+    tmp_path = None
+    try:
+        token, cookie = get_credentials()
+        lessons = fetch_lessons(token, cookie)
+        try:
+            ics_content, skipped = build_ics(lessons)
+        except (TypeError, ValueError, AttributeError, KeyError, IndexError):
+            raise SyncError("Invalid timetable", "Lesson data could not be converted. Existing calendar retained.") from None
+        if skipped or not ics_content.count("BEGIN:VEVENT\r\n"):
+            raise SyncError("Invalid timetable", "Missing or incomplete events. Existing calendar retained.")
+        output_path = Path("docs/timetable.ics")
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=output_path.parent, delete=False) as f:
+            tmp_path = Path(f.name)
+            f.write(ics_content)
+        os.replace(tmp_path, output_path)
+        report("Success", f"Fetched {len(lessons)} lessons and wrote {len(lessons)} events.")
+    except SyncError as exc:
+        report(exc.category, str(exc), failed=True)
+        raise SystemExit(1) from None
+    except OSError:
+        report("File error", "Could not write the calendar or workflow summary.", failed=True)
+        raise SystemExit(1) from None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
