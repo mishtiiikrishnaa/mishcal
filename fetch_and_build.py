@@ -168,37 +168,58 @@ def build_ics(lessons, calendar_name="SKCET Timetable"):
 
 
 def browser_lessons(email, password):
-    from playwright.sync_api import sync_playwright, Error
+    from playwright.sync_api import sync_playwright, Error, TimeoutError
+    stage = "launch browser"
     origin = "https://skcet.digiicampus.com"
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch()
             context = browser.new_context()
             page = context.new_page()
+            stage = 'open login page'
+            print(f"browser: {stage}", flush=True)
             page.goto(origin + "/V2/", wait_until="domcontentloaded", timeout=60000)
+            stage = 'locate and fill email field'
+            print(f"browser: {stage}", flush=True)
             page.get_by_placeholder("Registration id/email/phone no.").fill(email)
+            stage = 'locate and fill password field'
+            print(f"browser: {stage}", flush=True)
             page.get_by_placeholder("Password", exact=True).fill(password)
             # Use the ordinary login UI. Never solve or bypass a challenge.
             # Wait for the site's normal Turnstile success signal.
+            stage = 'locate verification response field'
+            print(f"browser: {stage}", flush=True)
             page.locator('input[name="cf-turnstile-response"]').wait_for(state="attached", timeout=30000)
+            stage = 'wait for normal verification'
+            print(f"browser: {stage}", flush=True)
             page.wait_for_function("""() => !!document.querySelector('input[name=cf-turnstile-response]')?.value""", timeout=30000)
+            stage = 'submit login and await response'
+            print(f"browser: {stage}", flush=True)
             with page.expect_response(lambda r: r.url == origin + "/rest/service/authenticate" and r.request.method == "POST", timeout=30000) as pending:
                 page.get_by_role("button", name="Sign in", exact=True).click()
             response = pending.value
             if not response.ok:
                 raise SystemExit("browser login rejected; use manual session mode")
+            stage = 'parse authentication response'
+            print(f"browser: {stage}", flush=True)
             token = response.json().get("res", {}).get("token")
             if not isinstance(token, str) or not token:
                 raise SystemExit("login did not return expected token")
+            stage = 'fetch calendar API'
+            print(f"browser: {stage}", flush=True)
             result = context.request.get(build_request_url(), headers={"Auth-Token": token, "Accept": "application/json", "Referer": origin + "/calendar"}, timeout=30000)
             if not result.ok:
                 raise SystemExit(f"calendar API returned HTTP {result.status}")
+            stage = 'parse calendar response'
+            print(f"browser: {stage}", flush=True)
             lessons = result.json()
             if not isinstance(lessons, list):
                 raise SystemExit("calendar response was not a list")
             return lessons
-    except (Error, ValueError, TypeError, AttributeError):
-        raise SystemExit("browser authentication or calendar fetch failed; verification or portal changes may require manual login") from None
+    except TimeoutError:
+        raise SystemExit(f"browser timeout at stage: {stage}; use manual mode if verification requires interaction") from None
+    except (Error, ValueError, TypeError, AttributeError) as exc:
+        raise SystemExit(f"browser failure at stage: {stage} ({type(exc).__name__})") from None
 
 
 def main():
