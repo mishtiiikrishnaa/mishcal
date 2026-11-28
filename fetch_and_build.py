@@ -13,8 +13,7 @@ from zoneinfo import ZoneInfo
 import urllib.request
 import urllib.parse
 from datetime import datetime, timedelta, timezone
-
-CLASS_IDS = [2467, 2484, 2495, 2508, 2519, 2530, 3597, 3979]
+CLASS_IDS = [2467, 2484, 2495, 2508, 2519, 2530, 2542, 3597, 3979, 4214, 5279, 5280, 5297, 5310, 5335, 5338, 5364, 5370, 5386, 5837, 5912]
 BASE_URL = "https://skcet.digiicampus.com/rest/classes/v2/lessons"
 WINDOW_DAYS_BACK = 3     # small buffer so "today" doesn't fall off the edge
 WINDOW_DAYS_FORWARD = 56  # ~8 weeks forward, plenty of runway between refreshes
