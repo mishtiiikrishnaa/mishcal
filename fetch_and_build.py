@@ -1,25 +1,12 @@
 #!/usr/bin/env python3
-"""
-digiicampus -> ics, live-fetch version.
-
-pulls a rolling window (today -> +56 days) directly from the real api,
-using AUTH_TOKEN and COOKIE from environment variables (injected via
-github actions secrets, never committed to the repo).
-
-your weekly job: grab a fresh Auth-Token + Cookie from browser devtools
-(same way you did the first time) and update the two github secrets:
-  DIGIICAMPUS_AUTH_TOKEN
-  DIGIICAMPUS_COOKIE
-
-then either wait for the scheduled run or trigger it manually from the
-Actions tab. that's the entire manual step. thirty seconds, once a week.
-"""
+"""Fetch timetable using normal browser login or existing session secrets."""
 import json
 import os
 import sys
 import urllib.request
 import urllib.parse
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 CLASS_IDS = [2467, 2484, 2495, 2508, 2519, 2530, 3597, 3979]
 BASE_URL = "https://skcet.digiicampus.com/rest/classes/v2/lessons"
@@ -28,7 +15,7 @@ WINDOW_DAYS_FORWARD = 56  # ~8 weeks forward, plenty of runway between refreshes
 
 
 def build_request_url():
-    now = datetime.now()
+    now = datetime.now(ZoneInfo("Asia/Kolkata"))
     start = now - timedelta(days=WINDOW_DAYS_BACK)
     end = now + timedelta(days=WINDOW_DAYS_FORWARD)
     params = [("classIds", str(cid)) for cid in CLASS_IDS]
@@ -59,7 +46,7 @@ def fetch_lessons(auth_token, cookie):
         raise SystemExit(
             f"api call failed with HTTP {e.code}. "
             f"most likely cause: your Auth-Token/Cookie secrets are stale or wrong. "
-            f"go refresh them. response body: {body[:500]}"
+            "go refresh them."
         )
     except Exception as e:
         raise SystemExit(f"api call failed outright: {e}")
@@ -180,17 +167,56 @@ def build_ics(lessons, calendar_name="SKCET Timetable"):
     return "\r\n".join(lines) + "\r\n", skipped
 
 
+def browser_lessons(email, password):
+    from playwright.sync_api import sync_playwright, Error
+    origin = "https://skcet.digiicampus.com"
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            context = browser.new_context()
+            page = context.new_page()
+            page.goto(origin + "/V2/", wait_until="domcontentloaded", timeout=60000)
+            page.get_by_placeholder("Registration id/email/phone no.").fill(email)
+            page.get_by_placeholder("Password", exact=True).fill(password)
+            # Use the ordinary login UI. Never solve or bypass a challenge.
+            # Wait for the site's normal Turnstile success signal.
+            page.locator('input[name="cf-turnstile-response"]').wait_for(state="attached", timeout=30000)
+            page.wait_for_function("""() => !!document.querySelector('input[name=cf-turnstile-response]')?.value""", timeout=30000)
+            with page.expect_response(lambda r: r.url == origin + "/rest/service/authenticate" and r.request.method == "POST", timeout=30000) as pending:
+                page.get_by_role("button", name="Sign in", exact=True).click()
+            response = pending.value
+            if not response.ok:
+                raise SystemExit("browser login rejected; use manual session mode")
+            token = response.json().get("res", {}).get("token")
+            if not isinstance(token, str) or not token:
+                raise SystemExit("login did not return expected token")
+            result = context.request.get(build_request_url(), headers={"Auth-Token": token, "Accept": "application/json", "Referer": origin + "/calendar"}, timeout=30000)
+            if not result.ok:
+                raise SystemExit(f"calendar API returned HTTP {result.status}")
+            lessons = result.json()
+            if not isinstance(lessons, list):
+                raise SystemExit("calendar response was not a list")
+            return lessons
+    except (Error, ValueError, TypeError, AttributeError):
+        raise SystemExit("browser authentication or calendar fetch failed; verification or portal changes may require manual login") from None
+
+
 def main():
-    auth_token = os.environ.get("DIGIICAMPUS_AUTH_TOKEN")
-    cookie = os.environ.get("DIGIICAMPUS_COOKIE")
-
-    if not auth_token or not cookie:
-        raise SystemExit(
-            "missing DIGIICAMPUS_AUTH_TOKEN or DIGIICAMPUS_COOKIE env vars. "
-            "set them as github actions secrets, this script won't run without them."
-        )
-
-    lessons = fetch_lessons(auth_token, cookie)
+    mode = os.environ.get("DIGIICAMPUS_MODE", "manual")
+    if mode == "browser":
+        email = os.environ.get("DIGIICAMPUS_EMAIL")
+        password = os.environ.get("DIGIICAMPUS_PASSWORD")
+        if not email or not password:
+            raise SystemExit("missing browser login secrets")
+        lessons = browser_lessons(email, password)
+    elif mode == "manual":
+        auth_token = os.environ.get("DIGIICAMPUS_AUTH_TOKEN")
+        cookie = os.environ.get("DIGIICAMPUS_COOKIE")
+        if not auth_token or not cookie:
+            raise SystemExit("missing manual session secrets")
+        lessons = fetch_lessons(auth_token, cookie)
+    else:
+        raise SystemExit("unknown authentication mode")
     ics_content, skipped = build_ics(lessons)
 
     output_path = "docs/timetable.ics"
