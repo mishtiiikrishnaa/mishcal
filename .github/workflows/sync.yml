@@ -1,21 +1,18 @@
 name: sync-digiicampus-timetable
 on:
   schedule:
-    # runs every Tuesday and Saturday at 03:00 UTC = 08:30 IST.
-    # swap "2,6" for any two days you want: 0=Sun 1=Mon 2=Tue 3=Wed 4=Thu 5=Fri 6=Sat
+    # Tuesday and Saturday, 08:30 IST
     - cron: "0 3 * * 2,6"
-  workflow_dispatch:
-    inputs:
-      mode:
-        description: Authentication mode (browser is experimental)
-        type: choice
-        options: [manual, browser]
-        default: manual
+  workflow_dispatch: {}
 permissions:
   contents: write
+concurrency:
+  group: digiicampus-timetable-sync
+  cancel-in-progress: false
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: checkout repo
         uses: actions/checkout@v4
@@ -23,16 +20,9 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: install browser dependencies
-        if: ${{ (inputs.mode || vars.DIGIICAMPUS_MODE || 'manual') == 'browser' }}
-        run: |
-          python -m pip install playwright
-          python -m playwright install --with-deps chromium
       - name: fetch lessons and build ics
         env:
-          DIGIICAMPUS_MODE: ${{ inputs.mode || vars.DIGIICAMPUS_MODE || 'manual' }}
-          DIGIICAMPUS_EMAIL: ${{ secrets.DIGIICAMPUS_EMAIL }}
-          DIGIICAMPUS_PASSWORD: ${{ secrets.DIGIICAMPUS_PASSWORD }}
+          DIGIICAMPUS_SESSION: ${{ secrets.DIGIICAMPUS_SESSION }}
           DIGIICAMPUS_AUTH_TOKEN: ${{ secrets.DIGIICAMPUS_AUTH_TOKEN }}
           DIGIICAMPUS_COOKIE: ${{ secrets.DIGIICAMPUS_COOKIE }}
         run: python fetch_and_build.py
@@ -41,5 +31,7 @@ jobs:
           git config user.name "digiicampus-sync-bot"
           git config user.email "actions@users.noreply.github.com"
           git add docs/timetable.ics
-          git diff --staged --quiet || git commit -m "sync: refresh timetable.ics"
-          git push
+          if ! git diff --staged --quiet; then
+            git commit -m "sync: refresh timetable.ics"
+            git push
+          fi
